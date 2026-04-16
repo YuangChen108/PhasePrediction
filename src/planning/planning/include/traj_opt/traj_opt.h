@@ -271,7 +271,8 @@ class TrajOpt {
                      const int& N,
                      Trajectory<7>& traj, 
                      const double& t_replan = -1.0,
-                     const double& z_floor_limit = -1000.0);
+                     const double& z_floor_limit = -1000.0,
+                    const double& optimal_T = -1);
 
   // landing-yaw traj generation
   bool generate_traj(const Eigen::MatrixXd& iniState,

@@ -216,7 +216,8 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
                             const int& N,
                             Trajectory<7>& traj,
                             const double& t_replan,
-                            const double& z_floor_limit) {                 
+                            const double& z_floor_limit,
+                            const double& optimal_T) {                 
   INFO_MSG("------seg: " << N);
 
   // 🌟 新增：从 ROS 参数服务器直接抓取当前海浪频率和均值
@@ -378,7 +379,7 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
     bvp_f.col(2) = forward_thrust(tail_f) * z_d_ + g_;
     // bvp_f.col(2) = forward_thrust(tail_f) * Eigen::Vector3d(0, 0, 1) + g_;
     bvp_f.col(3).setZero();
-    double T_bvp = (bvp_f.col(0) - bvp_i.col(0)).norm() / 3.0; // init v
+    double T_bvp = (optimal_T > 0.1) ? optimal_T : (bvp_f.col(0) - bvp_i.col(0)).norm() / 3.0;
     Piece<7>::CoefficientMat coeffMat;
     double max_omega = 0;
     do {
@@ -742,11 +743,26 @@ inline double objectiveFuncLanding(void* ptrObj,
   //! 6.4. propogate gradient of all penalty to vt, at 
   grad_vt.setZero();
   if (obj.rhoVt_ > -1) {
+  // 基础的空间轨迹带来的末端速度梯度
     grad_vt.x() = grad_tailV.dot(Rz * x_d_);
     grad_vt.y() = grad_tailV.dot(Rz * y_d_);
-    double vt_sqr = vt.squaredNorm();
-    cost += obj.rhoVt_ * vt_sqr;
-    grad_vt += obj.rhoVt_ * 2 * vt;
+    
+    // ==================== 🚀 后端末端速度软约束惩罚 (J_ineq) ====================
+    // vt 向量本质上就是无人机和甲板期望追踪速度的差值
+    double v_diff_norm = vt.norm(); 
+    double v_tol = 0.15; // 容忍偏差速度 (可调参数，比如0.15m/s)
+    
+    if (v_diff_norm > v_tol) {
+        double violation = v_diff_norm - v_tol;
+        double w_safe = obj.rhoVt_; // 复用 rhoVt_ 作为 w_safe 惩罚权重
+        
+        // 计算公式：J_ineq = w_safe * violation^3
+        cost += w_safe * violation * violation * violation;
+        
+        // 梯度求导：dJ/dvt = 3 * w_safe * violation^2 * (vt / ||vt||)
+        grad_vt += 3.0 * w_safe * violation * violation * (vt / v_diff_norm);
+    }
+    // =========================================================================
   }
 
   grad_at.setZero();
@@ -761,8 +777,44 @@ inline double objectiveFuncLanding(void* ptrObj,
   //! 7. propogate gradient to opt variable P & tau
   gradt = 0.0;
   obj.minco_s4_opt_.gdT += obj.rhoT_land_;
+
+  // ==================== 🌊 后端相位积分与梯度下降 (J_phase) ====================
+  // 1. 提取当前海浪参数
+  double w = wave_freq_;
+  double dz = car_p_.z() - z_mean_;
+  double vz0 = car_v_.z();
+  
+  // 2. 构造闭包函数：计算 t 时刻的海浪加加速度 (Jerk_Z)
+  // j_z(t) = dz*w^3*sin(wt) - vz0*w^2*cos(wt)
+  auto get_wave_jerk = [&](double time_t) {
+      return dz * w * w * w * std::sin(w * time_t) - vz0 * w * w * std::cos(w * time_t);
+  };
+
+  double T_total = obj.N_ * dT; // 当前优化的末端总时间 T_Sigma
+  double delta_t = 0.5;         // 积分回看窗口 delta (秒)
+  
+  // 计算终端时刻和起点的 Jerk
+  double jz_T = get_wave_jerk(T_total);
+  double jz_T_delta = get_wave_jerk(std::max(0.0, T_total - delta_t));
+
+  // 权重参数 (你可以后续提取为类成员变量并在 yaml 中配置)
+  double w_align = 20.0; 
+  double gamma = 1.0;    
+
+  // 代价积分近似计算: J_phase = w_align * gamma * jz_T^2 * delta_t
+  double cost_phase = w_align * gamma * (jz_T * jz_T) * delta_t;
+  
+  // 核心！解析梯度计算 (按照你图片中的公式三): dJ/dT = w_align * gamma * (jz_T^2 - jz_T_delta^2)
+  double grad_phase_T = w_align * gamma * (jz_T * jz_T - jz_T_delta * jz_T_delta);
+
+  // 将代价和梯度累加到优化器中
+  cost += cost_phase;
+  obj.minco_s4_opt_.gdT += grad_phase_T;
+  // =========================================================================
+
   if (!obj.short_mode_){
     cost += obj.rhoT_land_ * dT;
+    // 将总的 gdT 转化为对内置变量 t 的梯度
     gradt = (obj.minco_s4_opt_.gdT + obj.minco_s2u_yaw_opt_.gdT) * gdT2t(t);
   }
   obj.cost_t_rec_ = obj.rhoT_land_ * dT;

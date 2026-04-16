@@ -396,11 +396,13 @@ TLPlanner::PlanResState TLPlanner::plan_land(const Odom& init_state_in, const Od
 
     // ==================== 路径搜索 (A*) ====================
     Eigen::MatrixXd init_state, init_yaw;
-    init_state.setZero(3, 3);
+    init_state.setZero(3, 4); // ⬅️ 核心修复：从 3x3 改成 3x4！
     init_yaw.setZero(1, 2);
     init_state.col(0) = init_state_in.odom_p_;
     init_state.col(1) = init_state_in.odom_v_;
     init_state.col(2) = init_state_in.odom_a_;
+    init_state.col(3).setZero(); // ⬅️ 新增：补齐第4列，初始 Jerk 设为 0
+    
     init_yaw(0, 0)    = rot_util::quaternion2yaw(init_state_in.odom_q_);
     init_yaw(0, 1)    = init_state_in.odom_dyaw_;
 
@@ -417,30 +419,26 @@ TLPlanner::PlanResState TLPlanner::plan_land(const Odom& init_state_in, const Od
         return FAIL;
     }
 
-    Trajectory<5> traj_land; 
-    Eigen::MatrixXd final_state, final_yaw;
-    final_state.setZero(3, 4);
-    final_yaw.setZero(1, 2);
+    Trajectory<7> traj_land; 
+    
+    // 设置降落轨迹的多项式段数 (保证柔性)
+    int N_segments = 6; 
 
-    // 高度下限清洗
-    for (auto& pt : path) {
-        pt.z() = std::max(pt.z(), z_pred_result.intercept_z);
-    }
-    
-    final_state.col(0) = path.back(); 
-    final_state.col(0).z() = tar.p_.z();
-    
-    // ==================== 🚀 预期末端速度约束 ====================
-    // 使用局部变量 intercept_vz
-    final_state.col(1) = Eigen::Vector3d(tar.v_*cos(tar.theta_), tar.v_*sin(tar.theta_), intercept_vz);
-    // ==========================================================
-    
-    final_yaw(0, 0) = tar.theta_;
-    
-    trajoptPtr_->set_track_angle(0.0);
-    trajoptPtr_->set_track_dis(0.0);
-
-    generate_new_traj_success = trajoptPtr_->generate_traj(init_state, final_state, init_yaw, final_yaw, 2.0, path, way_pts, target_predcit, traj_land);
+    // 调用我们在 traj_opt.h / .cc 里刚加好 optimal_T 的 12 参数究极接口！
+    generate_new_traj_success = trajoptPtr_->generate_traj(
+        init_state,                // 1. 无人机初始状态
+        init_yaw,                  // 2. 无人机初始偏航
+        tar_in.p_,                 // 3. 船的当前位置
+        target_data.odom_v_,       // 4. 船的当前速度
+        tar_in.theta_,             // 5. 船的偏航角
+        tar_in.omega_,             // 6. 船的角速度
+        target_data.odom_q_,       // 7. 船姿态四元数
+        N_segments,                // 8. 多项式段数
+        traj_land,                 // 9. 输出轨迹对象
+        0.0,                       // 10. t_replan (首次规划传0)
+        z_pred_result.intercept_z, // 11. Z轴下限约束
+        estimated_T                // 12. 🌟 核心：传给底层的最优相位时间
+    );
     
     auto end_solve = std::chrono::high_resolution_clock::now();
     double solve_time_ms = std::chrono::duration<double, std::milli>(end_solve - start_solve).count();
@@ -451,17 +449,25 @@ TLPlanner::PlanResState TLPlanner::plan_land(const Odom& init_state_in, const Od
     }
 
     // ==================== 状态机赋值 ====================
-    traj_data.traj_d5_ = traj_land;
-    traj_data.state_ = TrajData::D5; 
+    traj_data.traj_d7_ = traj_land;
+    traj_data.state_ = TrajData::D7;
     traj_data.start_time_ = TimeNow();
 
     // ==================== 为了 CSV 日志不报错的计算与占位 ====================
     bool is_use_predict = use_prediction_logic; // 🚀 自动同步 CSV 标志位
     double dist_3d = (init_state_in.odom_p_ - tar_in.p_).norm();
     double dist_xy = (init_state_in.odom_p_.head(2) - tar_in.p_.head(2)).norm();
-    Eigen::Vector3d target_p_final = final_state.col(0);
-    Eigen::Vector3d target_v_final = final_state.col(1);
-    double target_theta_final = final_yaw(0,0);
+    // ✅ 修复：由于废弃了硬编码的 final_state，直接从目标的预测数据中提取 CSV 需要记录的值
+    // target_p_final 我们使用算好高度的预测目标点
+    Eigen::Vector3d target_p_final;
+    target_p_final.head(2) = tar.p_.head(2); 
+    target_p_final.z() = z_pred_result.intercept_z; 
+
+    // target_v_final 我们使用预测的末端速度
+    Eigen::Vector3d target_v_final(tar.v_*cos(tar.theta_), tar.v_*sin(tar.theta_), z_pred_result.intercept_vz);
+    
+    // target_theta_final 依然是船的偏航角
+    double target_theta_final = tar.theta_;
     double target_omega_final = tar.omega_;
     int seg_num = 5;
     double z_offset = 0.0;
