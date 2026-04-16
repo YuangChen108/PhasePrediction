@@ -242,7 +242,7 @@ bool TLFSM::judge_to_stop(){
     // 🥇 第一优先级：黄金捕捉时刻 (Instant Cylinder Capture)
     // ============================================================
     // 只要有一帧满足：在甲板正上方 + 相对高度接近(允许轻微穿模) + 速度同步
-    if (dist_xy < 0.30 && z_diff >= -0.25 && z_diff <= 0.40) {
+    if (dist_xy < 0.25 && z_diff >= -0.25 && z_diff <= 0.15) {
         if (rel_speed_xy < 0.8) { 
             ROS_INFO_STREAM("\033[1;32m[FSM] 捕捉成功！瞬间进入降落窗口。切断电机！\033[0m");
             record_landing_state(true, "Cylinder_Drop_Success");

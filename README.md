@@ -19,8 +19,12 @@ chmod +x sh_utils/pub_triger.sh
 chmod +x sh_utils/land_triger.sh
 roslaunch mapping rviz_sim.launch
 ```
->时钟同步
-find . -type f -exec touch {} +
+>记录数据&画图
+rosbag record -O landing_bug_hunt.bag /target/odom /drone0/odom /drone0/traj /drone0/car_predict /drone0/car_predict_pt
+rosrun plotjuggler plotjuggler -d landing_bug_hunt.bag
+>或者用python
+python3 py_utils/bag_plot.py 
+
 
 >A small drone with the global map as the chasing target:
 ```

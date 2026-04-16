@@ -422,7 +422,7 @@ TLPlanner::PlanResState TLPlanner::plan_land(const Odom& init_state_in, const Od
     Trajectory<7> traj_land; 
     
     // 设置降落轨迹的多项式段数 (保证柔性)
-    int N_segments = 6; 
+    int N_segments = 8; 
 
     // 调用我们在 traj_opt.h / .cc 里刚加好 optimal_T 的 12 参数究极接口！
     generate_new_traj_success = trajoptPtr_->generate_traj(

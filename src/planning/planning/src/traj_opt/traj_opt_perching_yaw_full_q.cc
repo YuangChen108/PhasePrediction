@@ -7,6 +7,7 @@ using rot_util = rotation_util::RotUtil;
 //可修改变量
 static double wave_freq_ = 1.0; 
 static double z_mean_ = 0.0;
+static double optimal_T_global_ = -1.0;
 static Eigen::Vector3d car_p_, car_v_;
 static double car_v_value_;
 static double car_theta_, car_omega_;
@@ -219,7 +220,7 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
                             const double& z_floor_limit,
                             const double& optimal_T) {                 
   INFO_MSG("------seg: " << N);
-
+  optimal_T_global_ = optimal_T;
   // 🌟 新增：从 ROS 参数服务器直接抓取当前海浪频率和均值
   // 这样做只会在此函数调用时执行一次，绝对不会拖慢底层的 L-BFGS 优化循环！
   ros::param::get("prediction/wave_freq", wave_freq_);
@@ -382,20 +383,30 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
     double T_bvp = (optimal_T > 0.1) ? optimal_T : (bvp_f.col(0) - bvp_i.col(0)).norm() / 3.0;
     Piece<7>::CoefficientMat coeffMat;
     double max_omega = 0;
-    do {
-      T_bvp += 1.0;
-      CYRV_model(car_p_, car_v_, car_theta_, car_omega_, T_bvp, car_p1, car_theta1, grad_carp_t, grad_cartheta_t);
-      R_z(car_omega_, T_bvp, Rz, grad_Rz_t);
-      // bvp_f.col(0) = car_p_ + car_v_ * T_bvp;
-      bvp_f.col(0) = car_p1;
-      bvp_f.col(1) = Rz * car_v_;
-      bvp_f.col(2) = forward_thrust(tail_f) * Rz * z_d_ + g_;
-      bvp(T_bvp, bvp_i, bvp_f, coeffMat);
-      std::vector<double> durs{T_bvp};
-      std::vector<Piece<7>::CoefficientMat> coeffs{coeffMat};
-      Trajectory<7> traj(durs, coeffs);
-      max_omega = getMaxOmega(traj);
-    } while (max_omega > 1.5 * omega_max_); // if omega exceeds, repeat
+    // 🌟 修复：如果前端给定了时间 (降落模式)，直接使用，不进循环加时间！
+    if (optimal_T > 0.1) {
+        CYRV_model(car_p_, car_v_, car_theta_, car_omega_, T_bvp, car_p1, car_theta1, grad_carp_t, grad_cartheta_t);
+        R_z(car_omega_, T_bvp, Rz, grad_Rz_t);
+        bvp_f.col(0) = car_p1;
+        bvp_f.col(1) = Rz * car_v_;
+        bvp_f.col(2) = forward_thrust(tail_f) * Rz * z_d_ + g_;
+        bvp(T_bvp, bvp_i, bvp_f, coeffMat);
+    } else {
+        // 只有伴飞阶段 (optimal_T < 0.1) 才允许循环加时间
+        do {
+            T_bvp += 1.0;
+            CYRV_model(car_p_, car_v_, car_theta_, car_omega_, T_bvp, car_p1, car_theta1, grad_carp_t, grad_cartheta_t);
+            R_z(car_omega_, T_bvp, Rz, grad_Rz_t);
+            bvp_f.col(0) = car_p1;
+            bvp_f.col(1) = Rz * car_v_;
+            bvp_f.col(2) = forward_thrust(tail_f) * Rz * z_d_ + g_;
+            bvp(T_bvp, bvp_i, bvp_f, coeffMat);
+            std::vector<double> durs{T_bvp};
+            std::vector<Piece<7>::CoefficientMat> coeffs{coeffMat};
+            Trajectory<7> traj(durs, coeffs);
+            max_omega = getMaxOmega(traj);
+        } while (max_omega > 1.5 * omega_max_); 
+    }
 
     Eigen::VectorXd tt(8);
     tt(7) = 1.0;
@@ -811,6 +822,18 @@ inline double objectiveFuncLanding(void* ptrObj,
   cost += cost_phase;
   obj.minco_s4_opt_.gdT += grad_phase_T;
   // =========================================================================
+
+  // 🌟 新增：时间软锚点 (Elastic Anchor)
+  if (optimal_T_global_ > 0.1) {
+      double time_diff = T_total - optimal_T_global_;
+      // 使用较小的权重 (例如 50.0)。
+      // 这允许 L-BFGS 在前端时间附近微调 0.1~0.2秒，去寻找 J_phase 最优的波峰，
+      // 但如果它想拖延 1.0 秒，就会受到 50.0 * 1.0^2 = 50 的惩罚，从而阻止它大幅漂移。
+      double w_anchor = 50.0; 
+      
+      cost += w_anchor * time_diff * time_diff;
+      obj.minco_s4_opt_.gdT += 2.0 * w_anchor * time_diff;
+  }
 
   if (!obj.short_mode_){
     cost += obj.rhoT_land_ * dT;
