@@ -4,7 +4,7 @@ using rot_util = rotation_util::RotUtil;
 TLFSM::TLFSM(){
     #ifdef ROS
     para_ptr_ = std::make_shared<parameter_server::ParaeterSerer>(
-        "/home/Baseline1_PhaseSelection/src/planning/planning/config/config.yaml");
+        "/home/PhasePrediction/src/planning/planning/config/config.yaml");
     #endif
     #ifdef SS_DBUS
     para_ptr_ = std::make_shared<parameter_server::ParaeterSerer>(
@@ -225,7 +225,7 @@ bool TLFSM::judge_to_stop(){
 
     // ==================== 🛠️ 记录逻辑 (Lambda) ====================
     auto record_landing_state = [&](bool is_success, const std::string& reason) {
-        std::string state_path = "/home/Baseline1_PhaseSelection/experiments_data/landing_states.csv";
+        std::string state_path = "/home/PhasePrediction/experiments_data/landing_states.csv";
         std::ofstream state_file(state_path, std::ios::out | std::ios::app);
         if (state_file.is_open()) {
             state_file << ros::Time::now().toSec() << ","
@@ -242,7 +242,7 @@ bool TLFSM::judge_to_stop(){
     // 🥇 第一优先级：黄金捕捉时刻 (Instant Cylinder Capture)
     // ============================================================
     // 只要有一帧满足：在甲板正上方 + 相对高度接近(允许轻微穿模) + 速度同步
-    if (dist_xy < 0.35 && z_diff >= -0.25 && z_diff <= 0.40) {
+    if (dist_xy < 0.30 && z_diff >= -0.25 && z_diff <= 0.40) {
         if (rel_speed_xy < 0.8) { 
             ROS_INFO_STREAM("\033[1;32m[FSM] 捕捉成功！瞬间进入降落窗口。切断电机！\033[0m");
             record_landing_state(true, "Cylinder_Drop_Success");

@@ -263,9 +263,8 @@ TLPlanner::PlanResState TLPlanner::plan_land(const Odom& init_state_in, const Od
     auto start_solve = std::chrono::high_resolution_clock::now();
 
     // ==================== 🧪 实验对照组开关 (Baseline 开关) ====================
-    // true:  Baseline 1 (开启 XY 预测)
-    // false: Baseline 0 (完全关闭预测，认为目标静止)
-    bool use_prediction_logic = true; // 👈 在这里切换 Baseline 0 和 1
+    // true:  Baseline 1 (开启XYZ预测，仅为csv占位使用)
+    bool use_prediction_logic = true; // 
     // =========================================================================
 
     //! 1. target fix (水平运动预测)
@@ -309,49 +308,81 @@ TLPlanner::PlanResState TLPlanner::plan_land(const Odom& init_state_in, const Od
     // 加上降落板相对于船体中心的偏移
     tar_in.p_ = tar_in.p_ + rot_util::yaw2quaternion(tar_in.theta_) * land_dp_;
 
-    // ==================== 🚀 预测分支逻辑 (Baseline 开关控制) ====================
+    // ==================== 🌊 Phase Selection (动态相位选择) ====================
+    double estimated_T = plan_estimated_duration_; // 默认兜底时长
+
+    // 1. 设定搜索窗口：例如允许提前 1.5 秒或延后 2.0 秒降落
+    double search_min_T = std::max(1.0, plan_estimated_duration_ - 1.5);
+    double search_max_T = plan_estimated_duration_ + 2.0;
+    double search_dt = 0.05; // 搜索步长
+    
+    double best_cost = std::numeric_limits<double>::max();
+    double optimal_T = plan_estimated_duration_;
+    
+    double mock_z_mean = 0.0;
+    double dz0 = target_data.odom_p_.z() - mock_z_mean;
+    double vz0 = target_data.odom_v_.z();
+
+    // 2. 遍历所有可能的时间 T，寻找最安全的降落相位
+    for (double T_cand = search_min_T; T_cand <= search_max_T; T_cand += search_dt) {
+        double pred_vz = -dz0 * wave_omega_ * std::sin(wave_omega_ * T_cand) + vz0 * std::cos(wave_omega_ * T_cand);
+        double pred_z  = mock_z_mean + dz0 * std::cos(wave_omega_ * T_cand) + (vz0 / wave_omega_) * std::sin(wave_omega_ * T_cand);
+
+        double cost = 0.0;
+        
+        // 🛑 核心规则 1：惩罚向上拍击的相位！甲板往上冲时极其危险
+        if (pred_vz > 0.05) {
+            cost += pred_vz * 200.0; // 极高惩罚，形成绝对禁区
+        } else {
+            cost += std::abs(pred_vz) * 5.0; // 稍微奖励下降期（追着甲板落，相对速度小）
+        }
+
+        // 🛑 核心规则 2：尽量选波峰 (Z 值比较高的地方)，防止甲板在波谷被浪打湿
+        cost += (1.0 - pred_z) * 10.0; 
+
+        // 🛑 核心规则 3：时间代价，T 越接近原本期望的时间越好，防止悬停太久
+        cost += std::abs(T_cand - plan_estimated_duration_) * 8.0;
+
+        if (cost < best_cost) {
+            best_cost = cost;
+            optimal_T = T_cand;
+        }
+    }
+    
+    estimated_T = optimal_T; // 将寻找到的最佳时间赋给全局预测时间
+    INFO_MSG_GREEN("[Phase Selection] 找到最佳降落时长 (T*): " << estimated_T << "s");
+
+
+    // ==================== 🚀 预测分支逻辑 (使用 T*) ====================
     bool generate_new_traj_success = true;
     std::vector<Eigen::Vector3d> target_predcit;
     
-    if (use_prediction_logic) {
-        // 【Baseline 1】执行 CYRA 预测模型，并生成未来轨迹点阵
-        prediction::Predict::CYRA_model(tar_in, plan_estimated_duration_, tar);
-        generate_new_traj_success = prePtr_->predict(tar.p_, tar.v_, 0.0, tar.theta_, tar.omega_, target_predcit, tracking_dur_);
-    } else {
-        // 【Baseline 0】认为拦截点就是“此时此刻”的位置，速度设为 0
-        tar = tar_in;
-        tar.v_ = 0.0;
-        tar.omega_ = 0.0;
-        
-        // 填充静态点阵，让优化器以为终点没动
-        int pts_num = std::max(1, (int)(tracking_dur_ / tracking_dt_));
-        for (int i = 0; i < pts_num; ++i) {
-            target_predcit.push_back(tar_in.p_);
-        }
-    }
+    // 【Baseline 1】执行 CYRA 预测模型，生成直到 estimated_T 的未来轨迹点阵
+    prediction::Predict::CYRA_model(tar_in, estimated_T, tar);
+    // ✅ 修正：生成水平点阵的时长必须是 estimated_T，而不是旧的 tracking_dur_
+    generate_new_traj_success = prePtr_->predict(tar.p_, tar.v_, 0.0, tar.theta_, tar.omega_, target_predcit, estimated_T);
+
 
     if (!generate_new_traj_success) {
         INFO_MSG_RED("[tlplanner] Predict fail!");
         return FAIL;
     }
-    // =======================================================================
 
-    // ==================== 🚀 核心：接入外部 Z 轴动态预测 (LSTM 预留) ====================
-    // 从底层 target_data 中提取真实的当前高度与垂直速度
+    // ==================== 🚀 核心：接入外部 Z 轴动态预测 ====================
     double current_boat_z = tar_in.p_.z();
     double current_boat_vz = target_data.odom_v_.z(); 
 
-    // 调用我们在上面写好的接口
+    // ✅ 修正：传入的计算截击点时间和序列生成时间全部换成 estimated_T
     ZPredictionRes z_pred_result = get_external_z_prediction(
         current_boat_z, 
         current_boat_vz, 
-        plan_estimated_duration_, 
-        tracking_dur_, 
+        estimated_T, 
+        estimated_T, 
         tracking_dt_,
         wave_omega_
     );
 
-    // 1. 将预测出的未来 Z 轴高度序列，注入到目标预测阵列中 (CYRA 给出的 2D 骨架在此获得了高度)
+    // 将预测出的未来 Z 轴高度序列注入
     for (size_t i = 0; i < target_predcit.size(); ++i) {
         if (i < z_pred_result.future_z_seq.size()) {
             target_predcit[i].z() = z_pred_result.future_z_seq[i];
@@ -360,12 +391,10 @@ TLPlanner::PlanResState TLPlanner::plan_land(const Odom& init_state_in, const Od
         }
     }
     
-    // 2. 更新最终截击点 (tar) 的 Z 轴状态
     tar.p_.z() = z_pred_result.intercept_z;
     double intercept_vz = z_pred_result.intercept_vz;
-    // =======================================================================
 
-    //! 3. get inital state
+    // ==================== 路径搜索 (A*) ====================
     Eigen::MatrixXd init_state, init_yaw;
     init_state.setZero(3, 3);
     init_yaw.setZero(1, 2);
@@ -375,7 +404,6 @@ TLPlanner::PlanResState TLPlanner::plan_land(const Odom& init_state_in, const Od
     init_yaw(0, 0)    = rot_util::quaternion2yaw(init_state_in.odom_q_);
     init_yaw(0, 1)    = init_state_in.odom_dyaw_;
 
-    //! 4. path search (使用 A* 寻找下降走廊)
     Eigen::Vector3d p_start = init_state.col(0);
     std::vector<Eigen::Vector3d> path, way_pts;
     
@@ -389,27 +417,22 @@ TLPlanner::PlanResState TLPlanner::plan_land(const Odom& init_state_in, const Od
         return FAIL;
     }
 
-    //! 5. traj opt
     Trajectory<5> traj_land; 
     Eigen::MatrixXd final_state, final_yaw;
     final_state.setZero(3, 4);
     final_yaw.setZero(1, 2);
 
-    // 🚀 A* 路径的高度下限清洗（使用最新的预测拦截点兜底，防止 A* 寻路钻入水下）
+    // 高度下限清洗
     for (auto& pt : path) {
         pt.z() = std::max(pt.z(), z_pred_result.intercept_z);
     }
     
     final_state.col(0) = path.back(); 
-    final_state.col(0).z() = tar.p_.z(); // 此时的 tar.p_.z() 已经是 LSTM 预测的结果
+    final_state.col(0).z() = tar.p_.z();
     
     // ==================== 🚀 预期末端速度约束 ====================
-    if (use_prediction_logic) {
     // 使用局部变量 intercept_vz
     final_state.col(1) = Eigen::Vector3d(tar.v_*cos(tar.theta_), tar.v_*sin(tar.theta_), intercept_vz);
-    } else {
-        final_state.col(1) = Eigen::Vector3d(0.0, 0.0, 0.0);
-    }
     // ==========================================================
     
     final_yaw(0, 0) = tar.theta_;
@@ -440,7 +463,6 @@ TLPlanner::PlanResState TLPlanner::plan_land(const Odom& init_state_in, const Od
     Eigen::Vector3d target_v_final = final_state.col(1);
     double target_theta_final = final_yaw(0,0);
     double target_omega_final = tar.omega_;
-    double estimated_T = plan_estimated_duration_;
     int seg_num = 5;
     double z_offset = 0.0;
     double pred_offset = (target_p_final - tar_in.p_).norm();
@@ -465,7 +487,7 @@ TLPlanner::PlanResState TLPlanner::plan_land(const Odom& init_state_in, const Od
     static double run_id = time_sec; 
 
     static std::ofstream detail_file;
-    const std::string file_path = "/home/Baseline1_PhaseSelection/experiments_data/landing_deep_analysis.csv";
+    const std::string file_path = "/home/PhasePrediction/experiments_data/landing_deep_analysis.csv";
     
     std::ifstream check_file(file_path);
     bool file_exists = check_file.good();
@@ -495,7 +517,7 @@ TLPlanner::PlanResState TLPlanner::plan_land(const Odom& init_state_in, const Od
     // ==================== 7. Bag 与 Web 记录 ====================
     csvWriterPtr_->set_target_state(target_p_final, target_v_final, target_theta_final, target_omega_final);
 
-    std::string plan_path = "/home/Baseline1_PhaseSelection/experiments_data/planned_traj.csv";
+    std::string plan_path = "/home/PhasePrediction/experiments_data/planned_traj.csv";
     std::ofstream plan_file(plan_path, std::ios::out); 
     if (plan_file.is_open()) {
         plan_file << "Time,UAV_Plan_X,UAV_Plan_Y,UAV_Plan_Z,UAV_Plan_VX,UAV_Plan_VY,UAV_Plan_VZ\n";
