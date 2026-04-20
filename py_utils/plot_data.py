@@ -22,10 +22,12 @@ def run_analysis():
     df_p['Method'] = 'Proposed (ON)'
     df_raw = pd.concat([df_b, df_p])
 
-    # 2. 数据格式强制转换与清理
-    for col in ['Dist_XY', 'Dist_Z', 'Rel_VZ', 'Success']:
+    # 2. 数据格式强制转换与清理 (加入了 Boat_Z)
+    for col in ['Dist_XY', 'Dist_Z', 'Rel_VZ', 'Success', 'Boat_Z']:
         df_raw[col] = pd.to_numeric(df_raw[col], errors='coerce')
-    df_raw = df_raw.dropna(subset=['Dist_XY', 'Dist_Z', 'Success'])
+        
+    # 为了画图安全，把 Boat_Z 里的空值也剔除掉
+    df_raw = df_raw.dropna(subset=['Dist_XY', 'Dist_Z', 'Success', 'Boat_Z'])
     
     # ==========================================
     # 📊 提前计算所有核心统计指标 (用于画图与表格)
@@ -126,6 +128,74 @@ def run_analysis():
     plt.savefig('experimental_results_barcharts.png', dpi=300, bbox_inches='tight')
     plt.close(fig2)
 
+    # ==========================================
+    # 🎨 图表 3：降落相位核密度分布图 (Phase Distribution KDE)
+    # ==========================================
+    fig3 = plt.figure(figsize=(10, 6))
+    sns.set(style="whitegrid", font_scale=1.2)
+    
+    ax3 = sns.kdeplot(data=df_raw, x='Boat_Z', hue='Method', fill=True, 
+                      common_norm=False, palette=['#e74c3c', '#2ecc71'], alpha=0.5, linewidth=2)
+    
+    plt.title("Landing Phase Distribution (Boat_Z at Impact)", fontsize=16, pad=15)
+    plt.xlabel("Deck Height at Landing (Boat_Z / m)", fontsize=14)
+    plt.ylabel("Probability Density", fontsize=14)
+    
+    # 🌟 删掉 plt.legend(...) 这一行，让 Seaborn 自己管图例就行了！
+    
+    plt.tight_layout()
+    plt.savefig('experimental_results_phase_distribution.png', dpi=300, bbox_inches='tight')
+    plt.close(fig3)
+
+    # ==========================================
+    # 🎨 图表 4：安全着陆包络散点图 (Safe Landing Envelope)
+    # ==========================================
+    # 核心逻辑：直观展示“多大的误差和砸击速度会导致坠海”，并对比两种方法的落点
+    fig4 = plt.figure(figsize=(10, 8))
+    sns.set(style="ticks", font_scale=1.2)
+    
+    # 用形状代表方法，用颜色代表成功/失败
+    sns.scatterplot(data=df_raw, x='Dist_XY', y='Rel_VZ', 
+                    hue='Success', style='Method', 
+                    palette={1: '#2ecc71', 0: '#e74c3c'}, # 绿成功，红失败
+                    markers={'Baseline (OFF)': 'X', 'Proposed (ON)': 'o'},
+                    s=100, alpha=0.7, edgecolor='black')
+    
+    # 画一条代表物理极限的安全警戒线 (假设相对垂直速度 1.5m/s 是危险阈值)
+    plt.axhline(y=1.5, color='orange', linestyle='--', linewidth=2, label='Safety Threshold (Rel_VZ)')
+    # 画一条水平误差警戒线 (假设 0.3m 是降落板边缘)
+    plt.axvline(x=0.3, color='orange', linestyle='--', linewidth=2, label='Pad Edge (Dist_XY)')
+    
+    plt.title("Safe Landing Envelope: Horizontal Error vs. Impact Velocity", fontsize=16, pad=15)
+    plt.xlabel("Horizontal Error - Dist_XY (m)", fontsize=14)
+    plt.ylabel("Impact Velocity - Rel_VZ (m/s)", fontsize=14)
+    
+    # 优化图例
+    handles, labels = ax3.get_legend_handles_labels()
+    plt.legend(bbox_to_anchor=(1.05, 1), loc='upper left', borderaxespad=0.)
+    plt.grid(True, linestyle=':', alpha=0.6)
+    
+    plt.tight_layout()
+    plt.savefig('experimental_results_envelope.png', dpi=300, bbox_inches='tight')
+    plt.close(fig4)
+
+    # ==========================================
+    # 🎨 图表 5：高阶小提琴图 (替代或补充箱线图)
+    # ==========================================
+    fig5 = plt.figure(figsize=(10, 6))
+    sns.set(style="whitegrid", font_scale=1.2)
+    
+    # 🌟 新增 hue="Method" 和 legend=False
+    sns.violinplot(x="Method", y="Rel_VZ", data=df, inner="quartile", 
+                   hue="Method", legend=False, 
+                   palette=['#e74c3c', '#2ecc71'], alpha=0.8)
+    
+    plt.title("Density Distribution of Impact Velocity", fontsize=16, pad=15)
+    plt.ylabel("Impact Velocity - Rel_VZ (m/s)", fontsize=14)
+    
+    plt.tight_layout()
+    plt.savefig('experimental_results_violin.png', dpi=300, bbox_inches='tight')
+    plt.close(fig5)
     # ==========================================
     # 🖨️ 终端打印：论文专用格式输出
     # ==========================================

@@ -14,8 +14,8 @@ rostopic pub /move_base_simple/goal geometry_msgs/PoseStamped "header:
   frame_id: 'world'
 pose:
   position:
-    x: 5.0
-    y: 50.0
+    x: 35.0
+    y: 10.0
     z: 0.0
   orientation:
     x: 0.0
